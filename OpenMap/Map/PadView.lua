@@ -662,14 +662,20 @@ local function ScanModernQuestie()
 	local W, H = S.Size()
 	local px = FitPx() * zoom
 	local limitX, limitY = view:GetWidth() / 2 + 32, view:GetHeight() / 2 + 32
+	local rects = {}
 	local iter, registrations, first = hbd.EnumerateRegisteredWorldMapIcons()
 	for source, data in iter, registrations, first do
 		if not source.miniMapIcon and source.type ~= "line" and source.texture then
 			local wu, wv
 			-- The registration stays in map space while Questie's pooled icon can move.
 			if type(data.uiMapID) == "number" and type(data.mapX) == "number" and type(data.mapY) == "number" then
-				local l, r, t, b = S.Rect(data.uiMapID)
-				if l then wu, wv = l + data.mapX * (r - l), t + data.mapY * (b - t) end
+				local rect = rects[data.uiMapID]
+				if rect == nil then
+					local l, r, t, b = S.Rect(data.uiMapID)
+					rect = l and { l, r - l, t, b - t } or false
+					rects[data.uiMapID] = rect
+				end
+				if rect then wu, wv = rect[1] + data.mapX * rect[2], rect[3] + data.mapY * rect[4] end
 			end
 			if not wu and type(data.instanceID) == "number" and type(data.x) == "number" and type(data.y) == "number" then
 				wu, wv = S.FromYards(data.instanceID, data.y, data.x)
@@ -677,7 +683,7 @@ local function ScanModernQuestie()
 			if wu and wv and math.abs((wu - u) * W * px) < limitX and math.abs((wv - v) * H * px) < limitY then
 				local texture = source.texture
 				local atlas = texture:GetAtlas()
-				local file = texture:GetTexture()
+				local file = not atlas and texture:GetTexture() or nil
 				if atlas or file then
 					count = count + 1
 					local pin = modernPins[count]
@@ -686,16 +692,25 @@ local function ScanModernQuestie()
 						pin.texture = pin:CreateTexture(nil, "ARTWORK")
 						pin.texture:SetAllPoints()
 						pin.openmapNoPress = true
+						pin.questieColor = {}
 						modernPins[count] = pin
 					end
-					if atlas then
-						pin.texture:SetAtlas(atlas)
-					else
-						pin.texture:SetTexture(file)
-						pin.texture:SetTexCoord(texture:GetTexCoord())
+					if atlas ~= pin.questieAtlas or file ~= pin.questieTexture then
+						if atlas then pin.texture:SetAtlas(atlas) else pin.texture:SetTexture(file) end
+						pin.questieAtlas, pin.questieTexture = atlas, file
 					end
-					pin.texture:SetVertexColor(texture:GetVertexColor())
-					pin:SetSize(source:GetWidth(), source:GetHeight())
+					if not atlas then pin.texture:SetTexCoord(texture:GetTexCoord()) end
+					local r, g, b, a = texture:GetVertexColor()
+					local color = pin.questieColor
+					if r ~= color[1] or g ~= color[2] or b ~= color[3] or a ~= color[4] then
+						pin.texture:SetVertexColor(r, g, b, a)
+						color[1], color[2], color[3], color[4] = r, g, b, a
+					end
+					local width, height = source:GetSize()
+					if width ~= pin.questieWidth or height ~= pin.questieHeight then
+						pin:SetSize(width, height)
+						pin.questieWidth, pin.questieHeight = width, height
+					end
 					questieAt[pin] = { wu, wv, true, 0, registrations, source, data }
 				end
 			end
@@ -739,10 +754,19 @@ function PlaceQuestie()
 			-- (still the library's for the map: its frame may be the minimap's by now, OwnView.lua)
 			local registered = at[5][at[6] or icon]
 			if on and registered and (not at[7] or registered == at[7]) and x > -hw and x < hw and y > -hh and y < hh then
-				if icon:GetParent() ~= questieLayer then icon:SetParent(questieLayer) end
-				icon:ClearAllPoints()
-				icon:SetPoint("CENTER", questieLayer, "CENTER", x, -y)
-				icon:Show()
+				if at[6] then
+					-- Our markers have only one anchor, which SetPoint can update.
+					if x ~= icon.questieX or y ~= icon.questieY then
+						icon:SetPoint("CENTER", questieLayer, "CENTER", x, -y)
+						icon.questieX, icon.questieY = x, y
+					end
+					if not icon:IsShown() then icon:Show() end
+				else
+					if icon:GetParent() ~= questieLayer then icon:SetParent(questieLayer) end
+					icon:ClearAllPoints()
+					icon:SetPoint("CENTER", questieLayer, "CENTER", x, -y)
+					icon:Show()
+				end
 				seen[icon] = true
 				if at[3] and not icon.openmapPadTip then   -- (the mouse over Questie's: its tooltip, from this view: QuestieTip)
 					icon.openmapPadTip = true
