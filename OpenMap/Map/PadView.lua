@@ -644,8 +644,94 @@ local function IconWorld(icon, data)
 end
 
 -- which icons the addons have on the map now, and where: icon -> { u, v, Questie's, its show flag }
+local modernPins = {}
+local modernStatus = "not scanned"
+local modernLastError
+local modernCount, modernRegistered = 0, 0
+
+local function RememberQuestiePadError(message)
+	local stack = debugstack and debugstack(2, 8, 8) or ""
+	message = tostring(message) .. "\n" .. stack
+	if message == modernLastError then return message end
+	modernLastError = message
+	OpenMapDB = OpenMapDB or {}
+	local log = OpenMapDB.questiePadDiagnostics or {}
+	OpenMapDB.questiePadDiagnostics = log
+	log[#log + 1] = {
+		time = date("%Y-%m-%d %H:%M:%S"), zoom = zoom,
+		map = map and map:GetMapID(), registered = modernRegistered,
+		visible = modernCount, error = message,
+	}
+	if #log > 12 then table.remove(log, 1) end
+	ns:Print("Questie controller map: %s. Details: /openmap padview", message:match("^[^\n]*"))
+	return message
+end
+
+local function ScanModernQuestie()
+	modernCount, modernRegistered = 0, 0
+	if not mod.QuestieApi or not mod.QuestieApi() then
+		modernStatus = "legacy pins"
+		return
+	end
+	local loader = _G.QuestieLoader
+	local hbd = loader and loader:ImportModule("HBDPins")
+	if not hbd or not hbd.EnumerateRegisteredWorldMapIcons then
+		modernStatus = "Questie pin iterator unavailable"
+		return
+	end
+	modernStatus = "shared-layer pins"
+	if zoom < QUESTIE_FROM then
+		modernStatus = "below Questie zoom threshold"
+		return
+	end
+	local W, H = S.Size()
+	local px = FitPx() * zoom
+	local limitX, limitY = view:GetWidth() / 2 + 32, view:GetHeight() / 2 + 32
+	local iter, registrations, first = hbd.EnumerateRegisteredWorldMapIcons()
+	for source, data in iter, registrations, first do
+		modernRegistered = modernRegistered + 1
+		if not source.miniMapIcon and source.type ~= "line" and source.texture then
+			local wu, wv
+			-- The registration stays in map space while Questie's pooled icon can move.
+			if type(data.uiMapID) == "number" and type(data.mapX) == "number" and type(data.mapY) == "number" then
+				local l, r, t, b = S.Rect(data.uiMapID)
+				if l then wu, wv = l + data.mapX * (r - l), t + data.mapY * (b - t) end
+			end
+			if not wu and type(data.instanceID) == "number" and type(data.x) == "number" and type(data.y) == "number" then
+				wu, wv = S.FromYards(data.instanceID, data.y, data.x)
+			end
+			if wu and wv and math.abs((wu - u) * W * px) < limitX and math.abs((wv - v) * H * px) < limitY then
+				local texture = source.texture
+				local atlas = texture:GetAtlas()
+				local file = texture:GetTexture()
+				if atlas or file then
+					modernCount = modernCount + 1
+					local pin = modernPins[modernCount]
+					if not pin then
+						pin = CreateFrame("Button", nil, questieLayer)
+						pin.texture = pin:CreateTexture(nil, "ARTWORK")
+						pin.texture:SetAllPoints()
+						pin.openmapNoPress = true
+						modernPins[modernCount] = pin
+					end
+					if atlas then
+						pin.texture:SetAtlas(atlas)
+					else
+						pin.texture:SetTexture(file)
+						pin.texture:SetTexCoord(texture:GetTexCoord())
+					end
+					pin.texture:SetVertexColor(texture:GetVertexColor())
+					pin:SetSize(source:GetWidth(), source:GetHeight())
+					questieAt[pin] = { wu, wv, true, 0, registrations, source, data }
+				end
+			end
+		end
+	end
+end
+
 local function ScanQuestie()
 	wipe(questieAt)
+	xpcall(ScanModernQuestie, RememberQuestiePadError)
 	for name, lib in pairs(PinLibs()) do
 		local pins = lib.worldmapPins
 		local questie = name == QUESTIE_LIB or name == mod.QUESTIE_MODULE
@@ -677,7 +763,8 @@ function PlaceQuestie()
 			local on
 			if at[3] then on = questieOn else on = zoom >= QUESTIE_FROM or at[4] >= SHOW_CONTINENT end
 			-- (still the library's for the map: its frame may be the minimap's by now, OwnView.lua)
-			if on and at[5][icon] and x > -hw and x < hw and y > -hh and y < hh then
+			local registered = at[5][at[6] or icon]
+			if on and registered and (not at[7] or registered == at[7]) and x > -hw and x < hw and y > -hh and y < hh then
 				if icon:GetParent() ~= questieLayer then icon:SetParent(questieLayer) end
 				icon:ClearAllPoints()
 				icon:SetPoint("CENTER", questieLayer, "CENTER", x, -y)
@@ -710,11 +797,18 @@ function QuestieTip(icon, tooltip)
 		for other in pairs(questieShown) do
 			local ox, oy
 			if questieAt[other] and questieAt[other][3] then ox, oy = other:GetCenter() end
-			if ox and (ox - cx) ^ 2 + (oy - cy) ^ 2 <= QUESTIE_CLUSTER ^ 2 then near[#near + 1] = other end
+			if ox and (ox - cx) ^ 2 + (oy - cy) ^ 2 <= QUESTIE_CLUSTER ^ 2 then near[#near + 1] = questieAt[other][6] or other end
 		end
 	end
 	tooltip:Hide()                                  -- (an empty one up already would hold it off: its 0.05 s guard)
-	pcall(tips.ShowOnTooltip, icon, tooltip, nil, near)
+	local at = questieAt[icon]
+	if at and at[6] then
+		if at[5][at[6]] ~= at[7] then return end
+		local owner = tooltip ~= GameTooltip and icon or nil
+		xpcall(function() tips.ShowOnTooltip(at[6], tooltip, owner, near) end, RememberQuestiePadError)
+	else
+		pcall(tips.ShowOnTooltip, icon, tooltip, nil, near)
+	end
 	if tooltip ~= GameTooltip and tooltip:IsShown() and tooltip.SetAnchorType then
 		pcall(tooltip.SetAnchorType, tooltip, "ANCHOR_RIGHT")
 	end
@@ -734,14 +828,42 @@ local function QuestieAt(x, y)
 			end
 		end
 	end
-	return best
+	return best, bestD
+end
+
+local function HoverPin(x, y)
+	local icon, distance = QuestieAt(x, y)
+	local pin = S.PinAt(x, y, REACH)
+	if icon and pin then
+		local cx, cy = pin:GetCenter()
+		local es = pin:GetEffectiveScale()
+		local dx, dy = cx * es - x, cy * es - y
+		if distance <= dx * dx + dy * dy then return icon end
+	end
+	return pin or icon
 end
 
 -- the icon under the cursor gets the mouse's enter and leave (its tooltip, its highlight), as on the
 -- usual map (Gamepad.lua)
-local questieTipUp              -- the tooltip QuestieTip showed for the hovered icon (hidden as it's left)
+local questieTipUp
+local questiePadTooltip
+local hoveredQuestieData, hoveredQuestieSource, hoveredTooltipsDisabled
+
 local function Enter(pin)
-	if pin == hovered then return end
+	local at = pin and questieAt[pin]
+	local source = at and at[6]
+	local data = source and source.data
+	local tooltipsDisabled = at and at[3] and GetCVarBool and GetCVarBool("GamepadDisableTooltips")
+	if pin == hovered and data == hoveredQuestieData and source == hoveredQuestieSource
+		and tooltipsDisabled == hoveredTooltipsDisabled then return end
+	hoveredTooltipsDisabled = tooltipsDisabled
+	if hoveredQuestieData then
+		local questieFrame = QuestieLoader:ImportModule("QuestieFrame")
+		if questieFrame and questieFrame.ResetHoverHighlights then
+			pcall(questieFrame.ResetHoverHighlights, { data = hoveredQuestieData })
+		end
+	end
+	hoveredQuestieData, hoveredQuestieSource = data, source
 	local was = hovered
 	hovered = pin
 	if was then
@@ -756,8 +878,15 @@ local function Enter(pin)
 	if pin then
 		if pin.LockHighlight then pin:LockHighlight() end
 		if questieShown[pin] and questieAt[pin] and questieAt[pin][3] then   -- (Questie's: its tooltip from this view)
-			questieTipUp = _G.QuestieGamepadMapTooltip or GameTooltip
-			QuestieTip(pin, questieTipUp)
+			if not tooltipsDisabled then
+				-- A dedicated tooltip anchors to the visible marker, even if Questie
+				-- has never shown its native controller tooltip in this zone.
+				if not questiePadTooltip then
+					questiePadTooltip = CreateFrame("GameTooltip", "OpenMapQuestiePadTooltip", UIParent, "GameTooltipTemplate")
+				end
+				questieTipUp = questiePadTooltip
+				QuestieTip(pin, questieTipUp)
+			end
 		else
 			local enter = pin:GetScript("OnEnter")
 			if enter then pcall(enter, pin, false) end
@@ -880,7 +1009,7 @@ local function OnUpdate(_, elapsed)
 		overWindow = (ctl or blocked) and true or false
 		wheelFrame = overWindow and mod.PadWheelAt and mod.PadWheelAt(x, y) or nil
 		if ctl or blocked or dungeon then Enter(ctl)
-		else Enter(x and (S.PinAt(x, y, REACH) or QuestieAt(x, y)) or nil) end
+		else Enter(x and HoverPin(x, y) or nil) end
 		-- (the place's name: not over OpenMap's windows or a dungeon's map, whose own names are there)
 		PlaceLabel(not (ctl or blocked or dungeon) and x or nil, y)
 	end
@@ -1136,6 +1265,12 @@ function mod.PadViewDiag()
 		diag.panel or tostring(mod.PanelBuilt and mod.PanelBuilt() or false))
 	ns:Print("Quest log: hooked %s; last: %s. Corpse: %s.", diag.questHooks or "nothing", diag.quest or "none picked yet",
 		diag.corpse or "not looked for yet")
+	ns:Print("Questie controller map: %s; zoom %s; %d registered pins, %d in view.",
+		modernStatus, zoom and ("%.2f"):format(zoom) or "not built", modernRegistered, modernCount)
+	ns:Print("Controller tooltips disabled: %s; Questie hover active: %s.",
+		tostring(GetCVarBool and GetCVarBool("GamepadDisableTooltips") or false), tostring(questieTipUp and questieTipUp:IsShown() or false))
+	local log = OpenMapDB and OpenMapDB.questiePadDiagnostics
+	if log and #log > 0 then ns:Print("Last Questie controller fault: %s", log[#log].error) end
 	if mod.QuestsPadDiag then
 		local ok, line = pcall(mod.QuestsPadDiag)
 		ns:Print("%s", ok and line or ("Quest icons: " .. tostring(line)))
