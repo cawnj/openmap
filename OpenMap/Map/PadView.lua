@@ -645,43 +645,18 @@ end
 
 -- which icons the addons have on the map now, and where: icon -> { u, v, Questie's, its show flag }
 local modernPins = {}
-local modernStatus = "not scanned"
-local modernLastError
-local modernCount, modernRegistered = 0, 0
-
-local function RememberQuestiePadError(message)
-	local stack = debugstack and debugstack(2, 8, 8) or ""
-	message = tostring(message) .. "\n" .. stack
-	if message == modernLastError then return message end
-	modernLastError = message
-	OpenMapDB = OpenMapDB or {}
-	local log = OpenMapDB.questiePadDiagnostics or {}
-	OpenMapDB.questiePadDiagnostics = log
-	log[#log + 1] = {
-		time = date("%Y-%m-%d %H:%M:%S"), zoom = zoom,
-		map = map and map:GetMapID(), registered = modernRegistered,
-		visible = modernCount, error = message,
-	}
-	if #log > 12 then table.remove(log, 1) end
-	ns:Print("Questie controller map: %s. Details: /openmap padview", message:match("^[^\n]*"))
-	return message
-end
 
 local function ScanModernQuestie()
-	modernCount, modernRegistered = 0, 0
+	local count = 0
 	if not mod.QuestieApi or not mod.QuestieApi() then
-		modernStatus = "legacy pins"
 		return
 	end
 	local loader = _G.QuestieLoader
 	local hbd = loader and loader:ImportModule("HBDPins")
 	if not hbd or not hbd.EnumerateRegisteredWorldMapIcons then
-		modernStatus = "Questie pin iterator unavailable"
 		return
 	end
-	modernStatus = "shared-layer pins"
 	if zoom < QUESTIE_FROM then
-		modernStatus = "below Questie zoom threshold"
 		return
 	end
 	local W, H = S.Size()
@@ -689,7 +664,6 @@ local function ScanModernQuestie()
 	local limitX, limitY = view:GetWidth() / 2 + 32, view:GetHeight() / 2 + 32
 	local iter, registrations, first = hbd.EnumerateRegisteredWorldMapIcons()
 	for source, data in iter, registrations, first do
-		modernRegistered = modernRegistered + 1
 		if not source.miniMapIcon and source.type ~= "line" and source.texture then
 			local wu, wv
 			-- The registration stays in map space while Questie's pooled icon can move.
@@ -705,14 +679,14 @@ local function ScanModernQuestie()
 				local atlas = texture:GetAtlas()
 				local file = texture:GetTexture()
 				if atlas or file then
-					modernCount = modernCount + 1
-					local pin = modernPins[modernCount]
+					count = count + 1
+					local pin = modernPins[count]
 					if not pin then
 						pin = CreateFrame("Button", nil, questieLayer)
 						pin.texture = pin:CreateTexture(nil, "ARTWORK")
 						pin.texture:SetAllPoints()
 						pin.openmapNoPress = true
-						modernPins[modernCount] = pin
+						modernPins[count] = pin
 					end
 					if atlas then
 						pin.texture:SetAtlas(atlas)
@@ -731,7 +705,7 @@ end
 
 local function ScanQuestie()
 	wipe(questieAt)
-	xpcall(ScanModernQuestie, RememberQuestiePadError)
+	pcall(ScanModernQuestie)
 	for name, lib in pairs(PinLibs()) do
 		local pins = lib.worldmapPins
 		local questie = name == QUESTIE_LIB or name == mod.QUESTIE_MODULE
@@ -805,7 +779,7 @@ function QuestieTip(icon, tooltip)
 	if at and at[6] then
 		if at[5][at[6]] ~= at[7] then return end
 		local owner = tooltip ~= GameTooltip and icon or nil
-		xpcall(function() tips.ShowOnTooltip(at[6], tooltip, owner, near) end, RememberQuestiePadError)
+		pcall(tips.ShowOnTooltip, at[6], tooltip, owner, near)
 	else
 		pcall(tips.ShowOnTooltip, icon, tooltip, nil, near)
 	end
@@ -1265,12 +1239,6 @@ function mod.PadViewDiag()
 		diag.panel or tostring(mod.PanelBuilt and mod.PanelBuilt() or false))
 	ns:Print("Quest log: hooked %s; last: %s. Corpse: %s.", diag.questHooks or "nothing", diag.quest or "none picked yet",
 		diag.corpse or "not looked for yet")
-	ns:Print("Questie controller map: %s; zoom %s; %d registered pins, %d in view.",
-		modernStatus, zoom and ("%.2f"):format(zoom) or "not built", modernRegistered, modernCount)
-	ns:Print("Controller tooltips disabled: %s; Questie hover active: %s.",
-		tostring(GetCVarBool and GetCVarBool("GamepadDisableTooltips") or false), tostring(questieTipUp and questieTipUp:IsShown() or false))
-	local log = OpenMapDB and OpenMapDB.questiePadDiagnostics
-	if log and #log > 0 then ns:Print("Last Questie controller fault: %s", log[#log].error) end
 	if mod.QuestsPadDiag then
 		local ok, line = pcall(mod.QuestsPadDiag)
 		ns:Print("%s", ok and line or ("Quest icons: " .. tostring(line)))
